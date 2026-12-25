@@ -1891,6 +1891,440 @@ if (typeof exports === 'object' && typeof module === 'object') {
         return "";
       }
 
+
+      // ============================================================
+      // Binary inspection: HDR / bit depth / alpha / ICC / CMYK
+      // ============================================================
+      function isLikelySrgbIcc(icc) {
+        if (!icc || icc.length < 132) return false;
+        try {
+          const view = new DataView(icc.buffer, icc.byteOffset, icc.byteLength);
+          const count = view.getUint32(128, false);
+          if (count > 200 || 132 + count * 12 > icc.length) return false;
+          const tags = {};
+          for (let i = 0; i < count; i++) {
+            const off = 132 + i * 12;
+            const sig = String.fromCharCode(icc[off], icc[off+1], icc[off+2], icc[off+3]);
+            tags[sig] = { offset: view.getUint32(off + 4, false), size: view.getUint32(off + 8, false) };
+          }
+          let desc = "";
+          const d = tags.desc;
+          if (d && d.offset + 8 <= icc.length) {
+            const type = String.fromCharCode(icc[d.offset], icc[d.offset+1], icc[d.offset+2], icc[d.offset+3]);
+            if (type === "desc" && d.offset + 12 <= icc.length) {
+              const len = Math.min(view.getUint32(d.offset + 8, false), d.size - 12);
+              desc = new TextDecoder("latin1").decode(icc.subarray(d.offset + 12, d.offset + 12 + Math.max(0, len)));
+            } else if (type === "mluc" && d.offset + 16 <= icc.length) {
+              const recOff = view.getUint32(d.offset + 12, false);
+              if (d.offset + recOff + 8 <= icc.length) {
+                const strLen = view.getUint32(d.offset + recOff, false);
+                const strOff = view.getUint32(d.offset + recOff + 4, false);
+                const start = d.offset + strOff;
+                if (start + strLen <= icc.length) {
+                  desc = new TextDecoder("utf-16be").decode(icc.subarray(start, start + strLen));
+                }
+              }
+            }
+          }
+          const low = desc.toLowerCase();
+          if (/p3|adobe|prophoto|2020|dci|hdr|wide|rec\.?\s?709|bt\.?709/.test(low)) return false;
+          const xyz = (sig) => {
+            const t = tags[sig];
+            if (!t || t.offset + 20 > icc.length) return null;
+            const f = (o) => view.getInt32(o, false) / 65536;
+            return [f(t.offset + 8), f(t.offset + 12), f(t.offset + 16)];
+          };
+          const r = xyz("rXYZ"), g = xyz("gXYZ"), b = xyz("bXYZ");
+          if (!r || !g || !b) return false;
+          const primaries = (v) => {
+            const sum = v[0] + v[1] + v[2];
+            return sum > 0 ? [v[0] / sum, v[1] / sum] : [0, 0];
+          };
+          const expected = [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]];
+          const actual = [primaries(r), primaries(g), primaries(b)];
+          const primariesMatch = expected.every((e, i) =>
+            Math.abs(actual[i][0] - e[0]) < 0.01 && Math.abs(actual[i][1] - e[1]) < 0.01);
+          if (!primariesMatch) return false;
+          // Primaries alone could be a wide-gamut profile in disguise; require
+          // an explicit sRGB description as well (strict / safe side).
+          return low.includes("srgb");
+        } catch {
+          return false;
+        }
+      }
+
+      async function inflateZlibBytes(bytes) {
+        if (typeof DecompressionStream === "undefined") return null;
+        try {
+          const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+          return new Uint8Array(await new Response(stream).arrayBuffer());
+        } catch {
+          return null;
+        }
+      }
+
+      async function inspectImageBlob(blob, ext) {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const e = (ext || (blob.name ? splitFileName(blob.name).ext : "") || "").toLowerCase();
+        const info = {
+          kind: sniffImageKind(bytes) || (e === "gif" ? "gif" : e === "bmp" ? "bmp" : e === "svg" ? "svg" : ""),
+          ext: e,
+          isHdr: false, isGainMap: false, isHighBitDepth: false, bitDepth: 8,
+          hasAlpha: false, iccProfile: null, hasIcc: false,
+          isWideGamutIcc: false, isWideGamutNclx: false, isCmyk: false,
+          orientation: 1, isNonSrgbExif: false, isRaw: RAW_EXTS.has(e),
+          is16BitTiffEligible: false, tags: [],
+        };
+        const latin1 = (sub) => new TextDecoder("latin1").decode(sub);
+
+        if (info.kind === "jpeg") {
+          const iccChunks = [];
+          let off = 2;
+          while (off + 4 <= bytes.length) {
+            if (bytes[off] !== 0xff) break;
+            let marker = bytes[off + 1];
+            while (marker === 0xff && off + 2 < bytes.length) { off++; marker = bytes[off + 1]; }
+            if (marker === 0xd9 || marker === 0xda) break;
+            if (marker >= 0xd0 && marker <= 0xd7) { off += 2; continue; }
+            const len = (bytes[off + 2] << 8) | bytes[off + 3];
+            if (len < 2 || off + 2 + len > bytes.length) break;
+            const seg = bytes.subarray(off + 4, off + 2 + len);
+            if (marker === 0xe1 && seg.length >= 6 && latin1(seg.subarray(0, 6)) === "Exif\0\0") {
+              const t = seg.subarray(6);
+              if (t.length >= 8) {
+                const le = t[0] === 0x49 && t[1] === 0x49;
+                const tv = new DataView(t.buffer, t.byteOffset, t.byteLength);
+                const readIfd = (ifdOff, wanted) => {
+                  const found = {};
+                  if (ifdOff + 2 > t.length) return found;
+                  const n = tv.getUint16(ifdOff, le);
+                  for (let i = 0; i < n; i++) {
+                    const eo = ifdOff + 2 + i * 12;
+                    if (eo + 12 > t.length) break;
+                    const tag = tv.getUint16(eo, le);
+                    if (wanted.includes(tag)) {
+                      found[tag] = { type: tv.getUint16(eo + 2, le), count: tv.getUint32(eo + 4, le), valueOff: eo + 8, raw: tv.getUint32(eo + 8, le) };
+                    }
+                  }
+                  return found;
+                };
+                const ifd0 = readIfd(tv.getUint32(4, le), [0x0112, 0x8769]);
+                if (ifd0[0x0112]) info.orientation = tv.getUint16(ifd0[0x0112].valueOff, le) || 1;
+                if (ifd0[0x8769]) {
+                  const exif = readIfd(ifd0[0x8769].raw, [0xa001]);
+                  if (exif[0xa001] && tv.getUint16(exif[0xa001].valueOff, le) === 2) info.isNonSrgbExif = true;
+                }
+              }
+            } else if (marker === 0xe1) {
+              const text = latin1(seg);
+              if (/hdrgm:|HDRGainMap|GainMap/.test(text)) { info.isHdr = true; info.isGainMap = true; }
+            } else if (marker === 0xe2 && seg.length >= 14 && latin1(seg.subarray(0, 12)) === "ICC_PROFILE\0") {
+              iccChunks.push({ seq: seg[12], data: seg.subarray(14) });
+            } else if (marker === 0xe2 && seg.length >= 4 && latin1(seg.subarray(0, 4)) === "MPF\0") {
+              info.isHdr = true; info.isGainMap = true;
+            } else if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+              info.bitDepth = seg[0] || 8;
+              if (info.bitDepth > 8) { info.isHighBitDepth = true; info.isHdr = true; }
+              if (seg[5] === 4) info.isCmyk = true;
+            }
+            off += 2 + len;
+          }
+          if (iccChunks.length) {
+            iccChunks.sort((a, b) => a.seq - b.seq);
+            const total = iccChunks.reduce((sum, c) => sum + c.data.length, 0);
+            const icc = new Uint8Array(total);
+            let pos = 0;
+            for (const c of iccChunks) { icc.set(c.data, pos); pos += c.data.length; }
+            info.iccProfile = icc;
+          }
+        } else if (info.kind === "png") {
+          let off = 8;
+          while (off + 8 <= bytes.length) {
+            const len = ((bytes[off] << 24) | (bytes[off+1] << 16) | (bytes[off+2] << 8) | bytes[off+3]) >>> 0;
+            const type = latin1(bytes.subarray(off + 4, off + 8));
+            const data = bytes.subarray(off + 8, Math.min(bytes.length, off + 8 + len));
+            if (type === "IHDR" && data.length >= 10) {
+              info.bitDepth = data[8];
+              if (info.bitDepth > 8) info.isHighBitDepth = true;
+              if (data[9] === 4 || data[9] === 6) info.hasAlpha = true;
+            } else if (type === "tRNS") {
+              info.hasAlpha = true;
+            } else if (type === "iCCP") {
+              info.hasIcc = true;
+              const nul = data.indexOf(0);
+              if (nul >= 0 && data[nul + 1] === 0) {
+                info.iccProfile = await inflateZlibBytes(data.subarray(nul + 2));
+              }
+            } else if (type === "cICP" && data.length >= 4) {
+              if (data[1] === 16 || data[1] === 18) info.isHdr = true;
+              if (data[0] === 9 || data[0] === 11 || data[0] === 12) info.isWideGamutNclx = true;
+            }
+            if (type === "IEND") break;
+            off += 12 + len;
+          }
+        } else if (info.kind === "heic" || info.kind === "avif") {
+          const containers = new Set(["iprp", "ipco", "ipro", "moov", "trak", "mdia", "minf", "stbl", "sinf", "schi"]);
+          const walk = (start, end, depth) => {
+            let pos = start;
+            while (pos + 8 <= end && depth < 12) {
+              let size = ((bytes[pos] << 24) | (bytes[pos+1] << 16) | (bytes[pos+2] << 8) | bytes[pos+3]) >>> 0;
+              const type = latin1(bytes.subarray(pos + 4, pos + 8));
+              let header = 8;
+              if (size === 1 && pos + 16 <= end) {
+                const dv = new DataView(bytes.buffer, bytes.byteOffset + pos + 8, 8);
+                size = Number(dv.getBigUint64(0, false));
+                header = 16;
+              } else if (size === 0) {
+                size = end - pos;
+              }
+              if (size < header || pos + size > end + 8) break;
+              const boxEnd = Math.min(end, pos + size);
+              const body = pos + header;
+              if (type === "meta") {
+                walk(body + 4, boxEnd, depth + 1); // FullBox header
+              } else if (type === "iinf") {
+                const version = bytes[body];
+                walk(body + 4 + (version === 0 ? 2 : 4), boxEnd, depth + 1);
+              } else if (containers.has(type)) {
+                walk(body, boxEnd, depth + 1);
+              } else if (type === "infe") {
+                const version = bytes[body];
+                if (version >= 2 && body + 12 <= boxEnd) {
+                  const itemType = latin1(bytes.subarray(body + 8, body + 12));
+                  if (itemType === "tmap") { info.isHdr = true; info.isGainMap = true; }
+                }
+              } else if (type === "colr" && body + 4 <= boxEnd) {
+                const colourType = latin1(bytes.subarray(body, body + 4));
+                if (colourType === "nclx" && body + 11 <= boxEnd) {
+                  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                  const primaries = dv.getUint16(body + 4, false);
+                  const transfer = dv.getUint16(body + 6, false);
+                  if (transfer === 16 || transfer === 18) info.isHdr = true;
+                  if (primaries === 9 || primaries === 11 || primaries === 12) info.isWideGamutNclx = true;
+                } else if (colourType === "prof" || colourType === "rICC") {
+                  info.hasIcc = true;
+                  info.iccProfile = bytes.slice(body + 4, boxEnd);
+                }
+              } else if (type === "pixi" && body + 5 <= boxEnd) {
+                const channels = bytes[body + 4];
+                for (let i = 0; i < channels && body + 5 + i < boxEnd; i++) {
+                  const bits = bytes[body + 5 + i];
+                  if (bits > info.bitDepth) info.bitDepth = bits;
+                  if (bits > 8) info.isHighBitDepth = true;
+                }
+              }
+              pos += size;
+            }
+          };
+          walk(0, bytes.length, 0);
+        } else if (info.kind === "tiff") {
+          const ifds = parseTiffIfds(bytes);
+          for (const tags of ifds) {
+            if (tags[0xc612]) info.isRaw = true; // DNGVersion
+          }
+          const tags = ifds[0] || {};
+          const bps = tags[0x0102] || [8];
+          info.bitDepth = Math.max(...bps);
+          if (bps.some((v) => v > 8)) info.isHighBitDepth = true;
+          if (tags[0x0152]) info.hasAlpha = true;
+          if (tags[0x0112]?.[0]) info.orientation = tags[0x0112][0];
+          if (tags[0x8773]?.length) {
+            info.hasIcc = true;
+            info.iccProfile = Uint8Array.from(tags[0x8773]);
+          }
+          const spp = tags[0x0115]?.[0] || bps.length || 1;
+          info.is16BitTiffEligible = !info.isRaw &&
+            bps.length >= spp && bps.slice(0, spp).every((v) => v === 16) &&
+            spp >= 1 && spp <= 4 &&
+            [1, 32773].includes(tags[0x0103]?.[0] || 1) &&
+            (tags[0x011c]?.[0] || 1) === 1 &&
+            info.orientation === 1 &&
+            (tags[0x013d]?.[0] || 1) === 1 &&
+            !!(tags[0x0111] && tags[0x0117] && tags[0x0100]?.[0] && tags[0x0101]?.[0]);
+        } else if (info.kind === "webp") {
+          let off = 12;
+          while (off + 8 <= bytes.length) {
+            const type = latin1(bytes.subarray(off, off + 4));
+            const len = (bytes[off+4] | (bytes[off+5] << 8) | (bytes[off+6] << 16) | (bytes[off+7] << 24)) >>> 0;
+            const data = bytes.subarray(off + 8, Math.min(bytes.length, off + 8 + len));
+            if (type === "VP8X" && data.length >= 1 && (data[0] & 0x10)) info.hasAlpha = true;
+            if (type === "ALPH") info.hasAlpha = true;
+            if (type === "ICCP") { info.hasIcc = true; info.iccProfile = data.slice(); }
+            off += 8 + len + (len % 2);
+          }
+        } else if (info.kind === "gif") {
+          for (let i = 0; i + 3 < bytes.length; i++) {
+            if (bytes[i] === 0x21 && bytes[i+1] === 0xf9 && bytes[i+2] === 0x04 && (bytes[i+3] & 0x01)) {
+              info.hasAlpha = true;
+              break;
+            }
+          }
+        }
+        if (info.iccProfile) info.hasIcc = true;
+        info.isWideGamutIcc = info.hasIcc && !isLikelySrgbIcc(info.iccProfile);
+        if (info.isGainMap) info.tags.push("HDR Gain Map");
+        else if (info.isHdr) info.tags.push("HDR");
+        if (info.isHighBitDepth) info.tags.push(`${info.bitDepth}bit`);
+        if (info.isRaw) info.tags.push("RAW");
+        if (info.isCmyk) info.tags.push("CMYK");
+        if (info.isWideGamutNclx) info.tags.push("広色域");
+        if (info.isWideGamutIcc) info.tags.push("広色域ICC");
+        else if (info.hasIcc) info.tags.push("ICC");
+        if (info.isNonSrgbExif) info.tags.push("非sRGB EXIF");
+        if (info.hasAlpha) info.tags.push("透過");
+        return info;
+      }
+
+      // Reason a Canvas-based conversion would degrade this image, or null.
+      function canvasBlockReason(info) {
+        if (!info) return null;
+        if (info.isRaw) return "RAW/DNG は現像処理で画質・色が変わるため画像変換できません";
+        if (info.isGainMap) return "HDR Gain Map を保持できないため画像変換できません";
+        if (info.isHdr) return "HDR の輝度・色を保持できないため画像変換できません";
+        if (info.isHighBitDepth && !info.is16BitTiffEligible) return `${info.bitDepth}bit の階調を保持できないため画像変換できません`;
+        if (info.isCmyk) return "CMYK の色を保持できないため画像変換できません";
+        if (info.isWideGamutNclx) return "広色域（nclx）の色を保持できないため画像変換できません";
+        if (info.isNonSrgbExif && !info.hasIcc) return "ICC のない非sRGB（Adobe RGB 等）画像は色が変わるため画像変換できません";
+        return null;
+      }
+
+      function isJpegDctPdfAllowed(info) {
+        return info && info.kind === "jpeg" && info.orientation === 1 && !info.isCmyk;
+      }
+
+      // CRC32 for PNG chunks
+      const CRC_TABLE = (() => {
+        const table = new Int32Array(256);
+        for (let n = 0; n < 256; n++) {
+          let c = n;
+          for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+          table[n] = c;
+        }
+        return table;
+      })();
+      function crc32(bytes) {
+        let c = 0xffffffff;
+        for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      }
+      function pngChunk(type, data) {
+        const out = new Uint8Array(12 + data.length);
+        const view = new DataView(out.buffer);
+        view.setUint32(0, data.length, false);
+        for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+        out.set(data, 8);
+        view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
+        return out;
+      }
+
+      async function injectIccIntoPngBlob(pngBlob, iccProfile) {
+        const compressed = await tryDeflateZlib(iccProfile);
+        if (!compressed) {
+          throw new Error("ICC プロファイルを埋め込むための圧縮機能（CompressionStream）が使えないため、色劣化を防ぐため変換を中止しました。");
+        }
+        const bytes = new Uint8Array(await pngBlob.arrayBuffer());
+        const name = new TextEncoder().encode("ICC");
+        const iccpData = new Uint8Array(name.length + 2 + compressed.length);
+        iccpData.set(name, 0);
+        iccpData[name.length] = 0;
+        iccpData[name.length + 1] = 0;
+        iccpData.set(compressed, name.length + 2);
+        const iccpChunk = pngChunk("iCCP", iccpData);
+        const parts = [bytes.subarray(0, 8)];
+        let off = 8;
+        let inserted = false;
+        while (off + 8 <= bytes.length) {
+          const len = ((bytes[off] << 24) | (bytes[off+1] << 16) | (bytes[off+2] << 8) | bytes[off+3]) >>> 0;
+          const type = String.fromCharCode(bytes[off+4], bytes[off+5], bytes[off+6], bytes[off+7]);
+          const chunkEnd = Math.min(bytes.length, off + 12 + len);
+          if (!["sRGB", "iCCP", "gAMA", "cHRM"].includes(type)) {
+            parts.push(bytes.subarray(off, chunkEnd));
+            if (type === "IHDR" && !inserted) { parts.push(iccpChunk); inserted = true; }
+          }
+          off += 12 + len;
+          if (type === "IEND") break;
+        }
+        if (!inserted) throw new Error("PNG への ICC 埋め込みに失敗しました。");
+        return new Blob(parts, { type: "image/png" });
+      }
+
+      async function canvasToPngBlobWithIcc(canvas, info) {
+        const pngBlob = await canvasToBlob(canvas, "image/png");
+        if (info && info.iccProfile) return injectIccIntoPngBlob(pngBlob, info.iccProfile);
+        if (info && info.hasIcc) {
+          throw new Error("元の ICC プロファイルを抽出できないため、色劣化を防ぐため変換を中止しました。");
+        }
+        return pngBlob;
+      }
+
+      // 16-bit TIFF -> 16-bit PNG without Canvas (samples preserved exactly)
+      async function encode16BitTiffToPngBlob(sourceBlob, info) {
+        const bytes = new Uint8Array(await sourceBlob.arrayBuffer());
+        const ifds = parseTiffIfds(bytes);
+        const tags = ifds[0] || {};
+        const width = tags[0x0100]?.[0];
+        const height = tags[0x0101]?.[0];
+        const bps = tags[0x0102] || [];
+        const compression = tags[0x0103]?.[0] || 1;
+        const photometric = tags[0x0106]?.[0] ?? 2;
+        const spp = tags[0x0115]?.[0] || bps.length || 1;
+        const rowsPerStrip = tags[0x0116]?.[0] || height;
+        const stripOffsets = tags[0x0111];
+        const stripByteCounts = tags[0x0117];
+        const le = bytes[0] === 0x49;
+        if (!info.is16BitTiffEligible || !width || !height || !stripOffsets || !stripByteCounts) {
+          throw new Error("この 16bit TIFF は無劣化 PNG 変換の対象外（圧縮方式・配置・向き等）のため変換できません。");
+        }
+        const colorType = { 1: 0, 2: 4, 3: 2, 4: 6 }[spp];
+        const rowBytes = width * spp * 2;
+        const raw = new Uint8Array(height * (1 + rowBytes));
+        let y = 0;
+        for (let sIdx = 0; sIdx < stripOffsets.length && y < height; sIdx++) {
+          const rows = Math.min(rowsPerStrip, height - y);
+          const slice = bytes.subarray(stripOffsets[sIdx], stripOffsets[sIdx] + stripByteCounts[sIdx]);
+          const expected = rows * rowBytes;
+          const strip = compression === 32773 ? decodePackBits(slice, expected) : slice;
+          if (strip.length < expected) throw new Error("TIFF のストリップデータが不足しています。");
+          for (let r = 0; r < rows; r++) {
+            const dstRow = (y + r) * (1 + rowBytes);
+            raw[dstRow] = 0; // filter: None
+            const srcRow = r * rowBytes;
+            for (let i = 0; i < rowBytes; i += 2) {
+              let v = le ? (strip[srcRow + i] | (strip[srcRow + i + 1] << 8))
+                         : ((strip[srcRow + i] << 8) | strip[srcRow + i + 1]);
+              const channel = (i / 2) % spp;
+              if (photometric === 0 && spp <= 2 && channel === 0) v = 65535 - v;
+              raw[dstRow + 1 + i] = v >> 8;
+              raw[dstRow + 2 + i] = v & 0xff;
+            }
+          }
+          y += rows;
+        }
+        const idat = await tryDeflateZlib(raw);
+        if (!idat) throw new Error("PNG 圧縮機能（CompressionStream）が使えないため変換を中止しました。");
+        const ihdr = new Uint8Array(13);
+        const ihdrView = new DataView(ihdr.buffer);
+        ihdrView.setUint32(0, width, false);
+        ihdrView.setUint32(4, height, false);
+        ihdr[8] = 16;
+        ihdr[9] = colorType;
+        const parts = [
+          new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          pngChunk("IHDR", ihdr),
+        ];
+        if (info.iccProfile) {
+          const compressed = await tryDeflateZlib(info.iccProfile);
+          if (!compressed) throw new Error("ICC プロファイルを埋め込めないため変換を中止しました。");
+          const name = new TextEncoder().encode("ICC");
+          const iccpData = new Uint8Array(name.length + 2 + compressed.length);
+          iccpData.set(name, 0);
+          iccpData.set(compressed, name.length + 2);
+          parts.push(pngChunk("iCCP", iccpData));
+        }
+        parts.push(pngChunk("IDAT", idat), pngChunk("IEND", new Uint8Array(0)));
+        return new Blob(parts, { type: "image/png" });
+      }
+
       async function getLibheifInstance() {
         if (typeof globalThis.libheif === "undefined") {
           throw new Error("HEIC デコーダーが利用できません。Safari でお試しください。");
@@ -2037,41 +2471,6 @@ if (typeof exports === 'object' && typeof module === 'object') {
         return ifds;
       }
 
-      function extractEmbeddedJpegFromRaw(bytes) {
-        const ifds = parseTiffIfds(bytes);
-        let best = null;
-        let orientation = 1;
-        if (ifds[0] && ifds[0][0x0112] && ifds[0][0x0112][0]) {
-          orientation = ifds[0][0x0112][0];
-        }
-
-        const considerCandidate = (start, length) => {
-          if (!length || start < 0 || start + length > bytes.length) return;
-          if (bytes[start] !== 0xff || bytes[start + 1] !== 0xd8) return;
-          if (!best || length > best.length) {
-            best = bytes.subarray(start, start + length);
-          }
-        };
-
-        for (const tags of ifds) {
-          // JPEGInterchangeFormat (0x0201) + Length (0x0202)
-          if (tags[0x0201] && tags[0x0202]) {
-            considerCandidate(tags[0x0201][0], tags[0x0202][0]);
-          }
-          // JPEG-compressed single strip (Compression 6 or 7)
-          const comp = tags[0x0103]?.[0];
-          if ((comp === 6 || comp === 7) && tags[0x0111]?.length === 1 && tags[0x0117]?.length === 1) {
-            considerCandidate(tags[0x0111][0], tags[0x0117][0]);
-          }
-        }
-
-        if (!best) return null;
-        return {
-          blob: new Blob([best.slice()], { type: "image/jpeg" }),
-          orientation,
-        };
-      }
-
       function decodePackBits(src, expectedLen) {
         const out = new Uint8Array(expectedLen);
         let si = 0;
@@ -2117,7 +2516,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
         if (compression !== 1 && compression !== 32773) return null;
         if (planarConfig !== 1) return null;
         const bitDepth = bps[0] || 8;
-        if (bitDepth !== 8 && bitDepth !== 16) return null;
+        if (bitDepth !== 8) return null; // 16bit is handled losslessly by encode16BitTiffToPngBlob
 
         const bytesPerSample = bitDepth / 8;
         const canvas = document.createElement("canvas");
@@ -2127,12 +2526,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
         const imgData = ctx.createImageData(width, height);
         const dst = imgData.data;
 
-        const readSample = (buf, idx) => {
-          if (bitDepth === 8) return buf[idx];
-          const p = idx * 2;
-          const v = le ? (buf[p] | (buf[p + 1] << 8)) : ((buf[p] << 8) | buf[p + 1]);
-          return v >> 8;
-        };
+        const readSample = (buf, idx) => buf[idx];
 
         let y = 0;
         for (let s = 0; s < stripOffsets.length && y < height; s++) {
@@ -2167,67 +2561,6 @@ if (typeof exports === 'object' && typeof module === 'object') {
         }
         ctx.putImageData(imgData, 0, 0);
         return applyOrientationToCanvas(canvas, orientation);
-      }
-
-      // Capture a crisp still frame from iPhone MOV / MP4 / M4V video
-      function captureVideoFrameToCanvas(blob, fillWhiteBg = false) {
-        return new Promise((resolve, reject) => {
-          const url = URL.createObjectURL(blob);
-          const video = document.createElement("video");
-          video.muted = true;
-          video.playsInline = true;
-          video.preload = "auto";
-          video.src = url;
-
-          const cleanup = () => {
-            video.removeAttribute("src");
-            video.load();
-            URL.revokeObjectURL(url);
-          };
-
-          const timer = setTimeout(() => {
-            cleanup();
-            reject(new Error("動画の読み込みがタイムアウトしました。"));
-          }, 15000);
-
-          const drawFrame = () => {
-            clearTimeout(timer);
-            const w = video.videoWidth;
-            const h = video.videoHeight;
-            if (!w || !h) {
-              cleanup();
-              reject(new Error("動画からフレームを取得できませんでした。"));
-              return;
-            }
-            const canvas = document.createElement("canvas");
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext("2d");
-            if (fillWhiteBg) {
-              ctx.fillStyle = "#ffffff";
-              ctx.fillRect(0, 0, w, h);
-            }
-            ctx.drawImage(video, 0, 0, w, h);
-            cleanup();
-            resolve(canvas);
-          };
-
-          video.addEventListener("loadeddata", () => {
-            if (video.duration && video.duration > 0.2) {
-              video.currentTime = Math.min(0.1, video.duration * 0.05);
-            } else {
-              drawFrame();
-            }
-          }, { once: true });
-
-          video.addEventListener("seeked", drawFrame, { once: true });
-
-          video.addEventListener("error", () => {
-            clearTimeout(timer);
-            cleanup();
-            reject(new Error("この動画形式はブラウザで読み込めませんでした。"));
-          }, { once: true });
-        });
       }
 
       function fillCanvasBgIfNeeded(sourceCanvas, fillWhiteBg) {
@@ -2286,66 +2619,72 @@ if (typeof exports === 'object' && typeof module === 'object') {
         return { width: Math.max(1, Math.round(w || 1)), height: Math.max(1, Math.round(h || 1)) };
       }
 
-      async function renderImageToCanvas(blob, fillWhiteBg = false) {
-        // 1. Try native browser decode first (fastest & supports HEIC/TIFF/ProRAW natively on iOS/macOS Safari)
-        try {
-          const img = await loadImageFromBlob(blob);
-          const { width, height } = await resolveImageDimensions(blob, img);
+      async function renderImageToCanvas(blob, fillWhiteBg = false, info = null) {
+        if (!info) {
+          try { info = await inspectImageBlob(blob); } catch { info = null; }
+        }
+        const ext = blob.name ? splitFileName(blob.name).ext : (info?.ext || "");
+        const mime = (blob.type || "").toLowerCase();
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const kind = info?.kind || sniffImageKind(bytes);
+
+        if (info?.isRaw || RAW_EXTS.has(ext) || mime.includes("dng")) {
+          throw new Error("RAW/DNG は現像処理で画質・色が変わるため画像変換できません。ZIP / GZIP / Base64 をご利用ください。");
+        }
+
+        const drawToCanvas = (source, width, height) => {
           const canvas = document.createElement("canvas");
           canvas.width = width;
           canvas.height = height;
           const ctx = canvas.getContext("2d");
           if (!ctx) throw new Error("Canvas の初期化に失敗しました。");
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = "high";
           if (fillWhiteBg) {
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(0, 0, width, height);
           }
-          ctx.drawImage(img, 0, 0, width, height);
+          ctx.drawImage(source, 0, 0, width, height);
           return canvas;
-        } catch (nativeErr) {
-          // 2. Fallback decoders for non-Safari browsers (Chrome / Edge / Firefox / Windows / Android)
-          const bytes = new Uint8Array(await blob.arrayBuffer());
-          const kind = sniffImageKind(bytes);
-          const ext = blob.name ? splitFileName(blob.name).ext : "";
-          const mime = (blob.type || "").toLowerCase();
+        };
 
-          // HEIC / HEIF / HIF -> libheif-js (offline bundled decoder)
+        // 1. createImageBitmap without color-space conversion / premultiplying
+        let bitmapError = null;
+        if (typeof createImageBitmap === "function") {
+          for (const options of [
+            { colorSpaceConversion: "none", premultiplyAlpha: "none" },
+            { colorSpaceConversion: "none" },
+          ]) {
+            try {
+              const bitmap = await createImageBitmap(blob, options);
+              const canvas = drawToCanvas(bitmap, bitmap.width, bitmap.height);
+              if (typeof bitmap.close === "function") bitmap.close();
+              return canvas;
+            } catch (err) {
+              bitmapError = err;
+            }
+          }
+        }
+        if (info?.hasIcc) {
+          // Falling back to <img> would silently color-convert; refuse instead.
+          throw new Error("ICC プロファイル付き画像を色変換なしでデコードできないため、色劣化を防ぐため変換を中止しました。");
+        }
+
+        // 2. Native <img> decode (no ICC profile to preserve)
+        try {
+          const img = await loadImageFromBlob(blob);
+          const { width, height } = await resolveImageDimensions(blob, img);
+          return drawToCanvas(img, width, height);
+        } catch (nativeErr) {
+          // 3. Software fallbacks
           if (kind === "heic" || HEIF_EXTS.has(ext) || mime.includes("heic") || mime.includes("heif")) {
             const canvas = await decodeHeicWithLibheif(bytes);
             return fillCanvasBgIfNeeded(canvas, fillWhiteBg);
           }
-
-          // TIFF / TIF -> pure-JS TIFF decoder or embedded JPEG
           if (kind === "tiff" || TIFF_EXTS.has(ext) || mime.includes("tiff")) {
             const tiffCanvas = decodeTiffToCanvas(bytes);
             if (tiffCanvas) return fillCanvasBgIfNeeded(tiffCanvas, fillWhiteBg);
-            const embedded = extractEmbeddedJpegFromRaw(bytes);
-            if (embedded) {
-              const img = await loadImageFromBlob(embedded.blob);
-              const c = document.createElement("canvas");
-              c.width = img.naturalWidth;
-              c.height = img.naturalHeight;
-              c.getContext("2d").drawImage(img, 0, 0);
-              return fillCanvasBgIfNeeded(applyOrientationToCanvas(c, embedded.orientation), fillWhiteBg);
-            }
+            throw new Error("この TIFF は無劣化で変換できる形式（8bit、または対象の 16bit→PNG）ではありません。");
           }
-
-          // Apple ProRAW (DNG) & Camera RAW -> extract embedded full-res JPEG preview
-          if (RAW_EXTS.has(ext) || mime.includes("dng")) {
-            const embedded = extractEmbeddedJpegFromRaw(bytes);
-            if (embedded) {
-              const img = await loadImageFromBlob(embedded.blob);
-              const c = document.createElement("canvas");
-              c.width = img.naturalWidth;
-              c.height = img.naturalHeight;
-              c.getContext("2d").drawImage(img, 0, 0);
-              return fillCanvasBgIfNeeded(applyOrientationToCanvas(c, embedded.orientation), fillWhiteBg);
-            }
-          }
-
-          throw nativeErr;
+          throw bitmapError || nativeErr;
         }
       }
 
@@ -2409,45 +2748,6 @@ if (typeof exports === 'object' && typeof module === 'object') {
           }
         }
         return new Blob([buffer], { type: "image/bmp" });
-      }
-
-      // Pure JS PNG-wrapped ICO Encoder (up to 256×256 square)
-      async function canvasToIcoBlob(sourceCanvas) {
-        const size = Math.min(256, Math.max(sourceCanvas.width, sourceCanvas.height));
-        const iconCanvas = document.createElement("canvas");
-        iconCanvas.width = size;
-        iconCanvas.height = size;
-        const ctx = iconCanvas.getContext("2d");
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
-
-        const scale = Math.min(size / sourceCanvas.width, size / sourceCanvas.height);
-        const dw = Math.round(sourceCanvas.width * scale);
-        const dh = Math.round(sourceCanvas.height * scale);
-        const dx = Math.round((size - dw) / 2);
-        const dy = Math.round((size - dh) / 2);
-        ctx.drawImage(sourceCanvas, dx, dy, dw, dh);
-
-        const pngBlob = await canvasToBlob(iconCanvas, "image/png");
-        const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
-
-        const header = new Uint8Array(22);
-        const hv = new DataView(header.buffer);
-        // ICONDIR
-        hv.setUint16(0, 0, true);
-        hv.setUint16(2, 1, true); // type = icon
-        hv.setUint16(4, 1, true); // count = 1
-        // ICONDIRENTRY
-        hv.setUint8(6, size >= 256 ? 0 : size);
-        hv.setUint8(7, size >= 256 ? 0 : size);
-        hv.setUint8(8, 0);
-        hv.setUint8(9, 0);
-        hv.setUint16(10, 1, true);  // color planes
-        hv.setUint16(12, 32, true); // bits per pixel
-        hv.setUint32(14, pngBytes.length, true);
-        hv.setUint32(18, 22, true); // offset
-
-        return new Blob([header, pngBytes], { type: "image/x-icon" });
       }
 
       async function tryDeflateZlib(bytes) {
@@ -2608,16 +2908,23 @@ if (typeof exports === 'object' && typeof module === 'object') {
         return new Blob(chunks, { type: "application/pdf" });
       }
 
-      async function imagesToPdfBlob(imageBlobs) {
+      async function imagesToPdfBlob(imageBlobs, exts = []) {
         const pages = [];
-        for (const blob of imageBlobs) {
-          const rawBytes = new Uint8Array(await blob.arrayBuffer());
-          const jpegInfo = getJpegDimensionsAndOrientation(rawBytes);
+        for (let idx = 0; idx < imageBlobs.length; idx++) {
+          const blob = imageBlobs[idx];
+          const info = await inspectImageBlob(blob, exts[idx]);
           let page;
-          if (jpegInfo && jpegInfo.orientation === 1) {
+          if (isJpegDctPdfAllowed(info)) {
+            // Embed original JPEG bytes untouched (HDR/ICC/EXIF preserved)
+            const rawBytes = new Uint8Array(await blob.arrayBuffer());
+            const jpegInfo = getJpegDimensionsAndOrientation(rawBytes);
             page = { bytes: rawBytes, filter: "DCTDecode", colorSpace: "/DeviceRGB", imgW: jpegInfo.width, imgH: jpegInfo.height };
           } else {
-            const canvas = await renderImageToCanvas(blob, true);
+            const reason = canvasBlockReason(info);
+            if (reason) throw new Error(reason);
+            if (info.hasAlpha) throw new Error("透過を保持できないため PDF 変換できません。PNG をご利用ください。");
+            if (info.isWideGamutIcc) throw new Error("広色域 ICC の色を保持できないため PDF 変換できません。PNG をご利用ください。");
+            const canvas = await renderImageToCanvas(blob, true, info);
             const flate = await canvasToFlateRgb(canvas);
             page = { ...flate, imgW: canvas.width, imgH: canvas.height };
           }
@@ -2632,127 +2939,49 @@ if (typeof exports === 'object' && typeof module === 'object') {
         return buildPdfFromJpegPages(pages);
       }
 
-      async function textToPdfBlob(text, title) {
-        // High-DPI A4 page rendering so Japanese text is crystal clear with zero garbling
-        const pageWpx = 1240;
-        const pageHpx = 1754;
-        const margin = 88;
-        const fontSize = 22;
-        const lineHeight = 36;
-        const maxWidth = pageWpx - margin * 2;
-        const font = `${fontSize}px -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Meiryo", "Noto Sans JP", sans-serif`;
-
-        const measureCanvas = document.createElement("canvas");
-        const mCtx = measureCanvas.getContext("2d");
-        mCtx.font = font;
-
-        const wrappedLines = [];
-        const rawLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-        for (const rawLine of rawLines) {
-          if (rawLine === "") {
-            wrappedLines.push("");
-            continue;
-          }
-          let current = "";
-          for (const ch of rawLine) {
-            const candidate = current + ch;
-            if (mCtx.measureText(candidate).width > maxWidth && current.length > 0) {
-              wrappedLines.push(current);
-              current = ch;
-            } else {
-              current = candidate;
-            }
-          }
-          if (current) wrappedLines.push(current);
-        }
-
-        const headerHeight = title ? 56 : 0;
-        const linesPerPage = Math.max(1, Math.floor((pageHpx - margin * 2 - headerHeight) / lineHeight));
-        const totalPages = Math.max(1, Math.ceil(wrappedLines.length / linesPerPage));
-        const pages = [];
-
-        for (let p = 0; p < totalPages; p++) {
-          const canvas = document.createElement("canvas");
-          canvas.width = pageWpx;
-          canvas.height = pageHpx;
-          const ctx = canvas.getContext("2d");
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, pageWpx, pageHpx);
-
-          let y = margin;
-          if (title && p === 0) {
-            ctx.fillStyle = "#0f172a";
-            ctx.font = `700 28px -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif`;
-            ctx.fillText(title, margin, y + 24);
-            ctx.fillStyle = "#e2e8f0";
-            ctx.fillRect(margin, y + 38, maxWidth, 2);
-            y += headerHeight;
-          }
-
-          ctx.fillStyle = "#1e293b";
-          ctx.font = font;
-          const slice = wrappedLines.slice(p * linesPerPage, (p + 1) * linesPerPage);
-          for (const line of slice) {
-            if (line) ctx.fillText(line, margin, y + fontSize);
-            y += lineHeight;
-          }
-
-          // Page number footer
-          ctx.fillStyle = "#94a3b8";
-          ctx.font = `18px -apple-system, BlinkMacSystemFont, sans-serif`;
-          ctx.textAlign = "center";
-          ctx.fillText(`${p + 1} / ${totalPages}`, pageWpx / 2, pageHpx - 38);
-
-          const flate = await canvasToFlateRgb(canvas);
-          pages.push({
-            ...flate,
-            imgW: pageWpx,
-            imgH: pageHpx,
-            pageW: 595.28,
-            pageH: 841.89,
-          });
-        }
-
-        return buildPdfFromJpegPages(pages);
-      }
-
-      async function convertImageBlob(sourceBlob, baseName, targetFormat) {
+      async function convertImageBlob(sourceBlob, baseName, targetFormat, extHint) {
         if (targetFormat === "jpg" || targetFormat === "jpeg" || targetFormat === "webp") {
           throw new Error("不可逆形式への出力には対応していません。可逆圧縮（無劣化）形式を選んでください。");
-        }
-        if (targetFormat === "pdf") {
-          return { blob: await imagesToPdfBlob([sourceBlob]), ext: "pdf", note: "最高画質で PDF 化しました" };
-        }
-        if (targetFormat === "html") {
-          const pngCanvas = await renderImageToCanvas(sourceBlob, false);
-          const pngBlob = await canvasToBlob(pngCanvas, "image/png");
-          const dataUrl = await blobToDataUrl(pngBlob);
-          const html = `<!DOCTYPE html>\n<html lang="ja">\n<head>\n<meta charset="UTF-8" />\n<meta name="viewport" content="width=device-width, initial-scale=1.0" />\n<title>${escapeHtml(baseName)}</title>\n<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f3f5f8;padding:24px;box-sizing:border-box}img{max-width:100%;height:auto;border-radius:12px;box-shadow:0 8px 24px rgba(15,23,42,.12)}</style>\n</head>\n<body>\n<img src="${dataUrl}" alt="${escapeHtml(baseName)}" />\n</body>\n</html>\n`;
-          return { blob: new Blob([html], { type: MIME_MAP.html }), ext: "html", text: html };
         }
         if (targetFormat === "txt") {
           const dataUrl = await blobToDataUrl(sourceBlob);
           return { blob: new Blob([dataUrl], { type: MIME_MAP.txt }), ext: "txt", text: dataUrl };
         }
+        const info = await inspectImageBlob(sourceBlob, extHint);
+        if (targetFormat === "pdf") {
+          return { blob: await imagesToPdfBlob([sourceBlob], [extHint]), ext: "pdf", note: "無劣化で PDF 化しました" };
+        }
+        if (targetFormat === "png" && info.kind === "png") {
+          return { blob: sourceBlob, ext: "png", note: "元のまま完全保持しました" };
+        }
+        if (targetFormat === "png" && info.is16BitTiffEligible) {
+          return { blob: await encode16BitTiffToPngBlob(sourceBlob, info), ext: "png", note: "16bit のまま無劣化で PNG 化しました" };
+        }
+        const reason = canvasBlockReason(info);
+        if (reason) throw new Error(reason + "。ZIP / GZIP / Base64 をご利用ください。");
+        if (targetFormat === "bmp") {
+          if (info.hasAlpha) throw new Error("透過を保持できないため BMP 変換できません。PNG をご利用ください。");
+          if (info.isWideGamutIcc) throw new Error("広色域 ICC の色を保持できないため BMP 変換できません。PNG をご利用ください。");
+          const canvas = await renderImageToCanvas(sourceBlob, true, info);
+          return { blob: canvasToBmpBlob(canvas), ext: "bmp" };
+        }
+        if (targetFormat === "html") {
+          const pngCanvas = await renderImageToCanvas(sourceBlob, false, info);
+          const pngBlob = await canvasToPngBlobWithIcc(pngCanvas, info);
+          const dataUrl = await blobToDataUrl(pngBlob);
+          const html = `<!DOCTYPE html>\n<html lang="ja">\n<head>\n<meta charset="UTF-8" />\n<meta name="viewport" content="width=device-width, initial-scale=1.0" />\n<title>${escapeHtml(baseName)}</title>\n<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f3f5f8;padding:24px;box-sizing:border-box}img{max-width:100%;height:auto;border-radius:12px;box-shadow:0 8px 24px rgba(15,23,42,.12)}</style>\n</head>\n<body>\n<img src="${dataUrl}" alt="${escapeHtml(baseName)}" />\n</body>\n</html>\n`;
+          return { blob: new Blob([html], { type: MIME_MAP.html }), ext: "html", text: html };
+        }
         if (targetFormat === "svg") {
-          const canvas = await renderImageToCanvas(sourceBlob, false);
-          const pngBlob = await canvasToBlob(canvas, "image/png");
+          const canvas = await renderImageToCanvas(sourceBlob, false, info);
+          const pngBlob = await canvasToPngBlobWithIcc(canvas, info);
           const dataUrl = await blobToDataUrl(pngBlob);
           const svg = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${canvas.width}" height="${canvas.height}" viewBox="0 0 ${canvas.width} ${canvas.height}">\n  <image href="${dataUrl}" width="${canvas.width}" height="${canvas.height}" />\n</svg>\n`;
           return { blob: new Blob([svg], { type: MIME_MAP.svg }), ext: "svg", text: svg };
         }
-        if (targetFormat === "bmp") {
-          const canvas = await renderImageToCanvas(sourceBlob, true);
-          return { blob: canvasToBmpBlob(canvas), ext: "bmp" };
-        }
-        // Default: lossless PNG
-        const canvas = await renderImageToCanvas(sourceBlob, false);
-        const pngBlob = await canvasToBlob(canvas, "image/png");
-        const head = new Uint8Array(await sourceBlob.slice(0, 16).arrayBuffer());
-        if (sniffImageKind(head) === "png" && sourceBlob.size <= pngBlob.size) {
-          return { blob: sourceBlob, ext: "png" };
-        }
-        return { blob: pngBlob, ext: "png" };
+        // Default: lossless PNG (original ICC profile re-embedded)
+        const canvas = await renderImageToCanvas(sourceBlob, false, info);
+        return { blob: await canvasToPngBlobWithIcc(canvas, info), ext: "png" };
       }
 
       // ============================================================
@@ -3095,7 +3324,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
         let output = "";
 
         if (targetFormat === "pdf") {
-          return { blob: await textToPdfBlob(text, title), ext: "pdf", note: "高解像度日本語対応 PDF として出力しました" };
+          throw new Error("テキストの PDF 化はラスタライズによる劣化を伴うため対応していません。");
         }
 
         // Convert to intermediate structured data or rows where meaningful
@@ -3409,16 +3638,27 @@ if (typeof exports === 'object' && typeof module === 'object') {
           const allImages = state.files.every((f) => f.category === "image");
           const allTexts = state.files.every((f) => f.category === "text");
 
+          const blockedItem = allImages
+            ? state.files.find((f) => f.inspect && canvasBlockReason(f.inspect) && f.inspect.kind !== "png")
+            : null;
+          const stopNote = blockedItem
+            ? `（${canvasBlockReason(blockedItem.inspect)}ため、画像変換は停止しています）`
+            : "";
           addOptGroup(formatSelect, "まとめてアーカイブ", [
-            { value: "multi:zip", label: "ZIP にまとめて圧縮 (.zip)", ext: "zip", caption: "すべてのファイルを1つの ZIP にまとめます" },
+            { value: "multi:zip", label: "ZIP にまとめて圧縮 (.zip)", ext: "zip", caption: `すべてのファイルを元のまま1つの ZIP にまとめます${stopNote}` },
           ]);
 
-          if (allImages) {
-            addOptGroup(formatSelect, "一括画像変換（可逆圧縮・無劣化）", [
-              { value: "multi:img:png", label: "すべて PNG に変換 → ZIP (.zip)", ext: "zip", caption: "ロスレス PNG で一括変換します" },
-              { value: "multi:img:bmp", label: "すべて BMP に変換 → ZIP (.zip)", ext: "zip", caption: "無圧縮 BMP で一括変換します" },
-              { value: "multi:img:pdf", label: "1つの PDF にまとめる (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく複数ページ PDF に結合します" },
-            ]);
+          if (allImages && !blockedItem) {
+            const imgOptions = [
+              { value: "multi:img:png", label: "すべて PNG に変換 → ZIP (.zip)", ext: "zip", caption: "ピクセル無劣化で一括変換します（元が PNG のものは元のまま完全保持、EXIF等の撮影メタデータは非保持）" },
+            ];
+            if (state.files.every((f) => !f.inspect?.hasAlpha && !f.inspect?.isWideGamutIcc)) {
+              imgOptions.push({ value: "multi:img:bmp", label: "すべて BMP に変換 → ZIP (.zip)", ext: "zip", caption: "無圧縮 BMP で一括変換します" });
+            }
+            if (state.files.every((f) => isJpegDctPdfAllowed(f.inspect) || (!f.inspect?.hasAlpha && !f.inspect?.isWideGamutIcc))) {
+              imgOptions.push({ value: "multi:img:pdf", label: "1つの PDF にまとめる (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく複数ページ PDF に結合します" });
+            }
+            addOptGroup(formatSelect, "一括画像変換（可逆圧縮・無劣化）", imgOptions);
           } else if (allTexts) {
             addOptGroup(formatSelect, "一括テキスト変換", [
               { value: "multi:txt:json", label: "すべて JSON に変換 → ZIP (.zip)", ext: "zip" },
@@ -3429,11 +3669,10 @@ if (typeof exports === 'object' && typeof module === 'object') {
               { value: "multi:txt:md", label: "すべて Markdown に変換 → ZIP (.zip)", ext: "zip" },
               { value: "multi:txt:html", label: "すべて HTML に変換 → ZIP (.zip)", ext: "zip" },
               { value: "multi:txt:merge_txt", label: "1つの TXT に結合 (.txt)", ext: "txt" },
-              { value: "multi:txt:merge_pdf", label: "1つの PDF に結合 (.pdf)", ext: "pdf", caption: "日本語対応の高解像度 PDF で出力します" },
             ]);
           }
 
-          formatSelect.value = allImages ? "multi:img:png" : "multi:zip";
+          formatSelect.value = allImages && !blockedItem ? "multi:img:png" : "multi:zip";
           formatSelect.disabled = false;
           outputFilename.value = `${state.files[0].base}_bundle`;
           outputFilename.disabled = false;
@@ -3447,19 +3686,41 @@ if (typeof exports === 'object' && typeof module === 'object') {
         const norm = normalizeFormat(item.ext, item.file.type);
 
         if (item.category === "image") {
-          addOptGroup(formatSelect, "画像形式（可逆圧縮・無劣化）", [
-            { value: "img:png", label: norm === "png" ? "PNG (.png)（同じ形式）" : "PNG (.png)", ext: "png", caption: "ロスレス（劣化なし）で保存します" },
-            { value: "img:bmp", label: norm === "bmp" ? "BMP (.bmp)（同じ形式）" : "BMP (.bmp)", ext: "bmp", caption: "無圧縮 24bit BMP で保存します" },
-            { value: "img:svg", label: "SVG 埋め込み (.svg)", ext: "svg", caption: "ロスレス PNG を埋め込んだ SVG 形式で保存します" },
-          ]);
-          addOptGroup(formatSelect, "ドキュメント・圧縮・その他", [
-            { value: "img:pdf", label: "PDF (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく PDF に保存します" },
-            { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip", caption: "元のファイルを ZIP アーカイブにまとめます" },
-            { value: "archive:gz", label: "GZIP 圧縮 (.gz)", ext: "gz", caption: "GZIP 形式で圧縮して保存します" },
-            { value: "img:html", label: "HTML 埋め込み (.html)", ext: "html", caption: "画像を表示する単体 HTML ファイルを作成します" },
-            { value: "img:txt", label: "Base64 テキスト (.txt)", ext: "txt", caption: "Data URL 文字列として保存します" },
-          ]);
-          formatSelect.value = "img:png";
+          const info = item.inspect;
+          const reason = info ? canvasBlockReason(info) : null;
+          const isPng = info?.kind === "png";
+          const pngAllowed = isPng || info?.is16BitTiffEligible || !reason;
+          const bmpAllowed = !reason && !info?.hasAlpha && !info?.isWideGamutIcc;
+          const embedAllowed = !reason;
+          const pdfAllowed = isJpegDctPdfAllowed(info) || (!reason && !info?.hasAlpha && !info?.isWideGamutIcc);
+          const imgOptions = [];
+          if (pngAllowed) {
+            imgOptions.push({ value: "img:png", label: isPng ? "PNG (.png)（同じ形式）" : "PNG (.png)", ext: "png",
+              caption: isPng ? "元のまま完全保持します" : "ピクセル無劣化で保存します（EXIF等の撮影メタデータは非保持）" });
+          }
+          if (bmpAllowed) {
+            imgOptions.push({ value: "img:bmp", label: norm === "bmp" ? "BMP (.bmp)（同じ形式）" : "BMP (.bmp)", ext: "bmp", caption: "無圧縮 24bit BMP で保存します" });
+          }
+          if (embedAllowed) {
+            imgOptions.push({ value: "img:svg", label: "SVG 埋め込み (.svg)", ext: "svg", caption: "ロスレス PNG を埋め込んだ SVG 形式で保存します（EXIF等の撮影メタデータは非保持）" });
+          }
+          if (imgOptions.length) addOptGroup(formatSelect, "画像形式（可逆圧縮・無劣化）", imgOptions);
+          const docOptions = [];
+          if (pdfAllowed) {
+            docOptions.push({ value: "img:pdf", label: "PDF (.pdf)", ext: "pdf",
+              caption: isJpegDctPdfAllowed(info) ? "元の JPEG を無加工で埋め込み、HDR・ICC・EXIF を完全保持します" : "可逆圧縮で画質劣化なく PDF に保存します" });
+          }
+          const stopNote = reason && !isPng ? `（${reason}ため、画像変換は停止しています）` : "";
+          docOptions.push(
+            { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip", caption: `元のファイルをそのまま ZIP アーカイブにまとめます${stopNote}` },
+            { value: "archive:gz", label: "GZIP 圧縮 (.gz)", ext: "gz", caption: `元のファイルをそのまま GZIP で圧縮します${stopNote}` },
+          );
+          if (embedAllowed) {
+            docOptions.push({ value: "img:html", label: "HTML 埋め込み (.html)", ext: "html", caption: "画像を表示する単体 HTML ファイルを作成します（EXIF等の撮影メタデータは非保持）" });
+          }
+          docOptions.push({ value: "img:txt", label: "Base64 テキスト (.txt)", ext: "txt", caption: "元のバイト列を Data URL 文字列として完全保持します" });
+          addOptGroup(formatSelect, "ドキュメント・圧縮・その他", docOptions);
+          formatSelect.value = pngAllowed ? "img:png" : "archive:zip";
         } else if (item.category === "text") {
           addOptGroup(formatSelect, "テキスト・データ形式", [
             { value: "txt:txt", label: norm === "txt" ? "TXT (.txt)（同じ形式）" : "TXT (.txt)", ext: "txt" },
@@ -3472,7 +3733,6 @@ if (typeof exports === 'object' && typeof module === 'object') {
             { value: "txt:html", label: norm === "html" ? "HTML (.html)（同じ形式）" : "HTML (.html)", ext: "html" },
           ]);
           addOptGroup(formatSelect, "ドキュメント・圧縮", [
-            { value: "txt:pdf", label: "PDF (.pdf)", ext: "pdf", caption: "日本語対応の高解像度 PDF として出力します" },
             { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip" },
             { value: "archive:gz", label: "GZIP 圧縮 (.gz)", ext: "gz" },
             { value: "binary:base64", label: "Base64 テキスト (.txt)", ext: "txt" },
@@ -3491,16 +3751,12 @@ if (typeof exports === 'object' && typeof module === 'object') {
           ]);
           formatSelect.value = "livp:img:png";
         } else if (item.category === "video") {
-          addOptGroup(formatSelect, "動画から静止画を書き出し", [
-            { value: "video:img:png", label: "フレームを PNG に書き出し (.png)", ext: "png", caption: "可逆圧縮で画質劣化なく保存します" },
-            { value: "video:img:pdf", label: "フレームを PDF に書き出し (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく PDF に保存します" },
-          ]);
           addOptGroup(formatSelect, "アーカイブ・エンコード", [
-            { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip" },
-            { value: "archive:gz", label: "GZIP 圧縮 (.gz)", ext: "gz" },
-            { value: "binary:base64", label: "Base64 テキスト (.txt)", ext: "txt" },
+            { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip", caption: "動画フレームの切り出しは HDR 色空間等が失われるため対応していません。元のファイルをそのまま ZIP にまとめます" },
+            { value: "archive:gz", label: "GZIP 圧縮 (.gz)", ext: "gz", caption: "元のファイルをそのまま GZIP で圧縮します" },
+            { value: "binary:base64", label: "Base64 テキスト (.txt)", ext: "txt", caption: "元のバイト列を Data URL 文字列として完全保持します" },
           ]);
-          formatSelect.value = "video:img:png";
+          formatSelect.value = "archive:zip";
         } else if (item.category === "zip") {
           addOptGroup(formatSelect, "ZIP 解凍", [
             { value: "zip:extract", label: "解凍して保存（個別 / 一括）", ext: "", hideName: true, caption: "中のファイルを一覧表示し、個別に保存できます" },
@@ -3658,7 +3914,8 @@ if (typeof exports === 'object' && typeof module === 'object') {
 
           const displayExt = normalizeFormat(item.ext, item.file.type) || item.ext || "BINARY";
           selectedFileName.textContent = item.file.name;
-          selectedFileFormat.textContent = `現在の形式: ${formatDisplayLabel(displayExt)}`;
+          const tagText = item.inspect?.tags?.length ? ` [${item.inspect.tags.join(" / ")}]` : "";
+          selectedFileFormat.textContent = `現在の形式: ${formatDisplayLabel(displayExt)}${tagText}`;
           selectedFileSize.textContent = formatBytes(item.file.size);
 
           if (item.category === "zip" || item.category === "livp") {
@@ -3712,7 +3969,8 @@ if (typeof exports === 'object' && typeof module === 'object') {
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
               </button>
             `;
-            li.querySelector(".multi-item-ext").textContent = extLabel;
+            li.querySelector(".multi-item-ext").textContent = item.inspect?.tags?.length
+              ? `${extLabel} [${item.inspect.tags.join(" / ")}]` : extLabel;
             li.querySelector(".multi-item-name").textContent = item.file.name;
             li.querySelector(".multi-item-name").title = item.file.name;
             li.querySelector(".multi-item-size").textContent = formatBytes(item.file.size);
@@ -3747,7 +4005,11 @@ if (typeof exports === 'object' && typeof module === 'object') {
               }
             } catch { /* ignore */ }
           }
-          incoming.push({ file, base, ext, category });
+          let inspect = null;
+          if (category === "image") {
+            try { inspect = await inspectImageBlob(file, ext); } catch { inspect = null; }
+          }
+          incoming.push({ file, base, ext, category, inspect });
         }
 
         clearResultPanel();
@@ -3823,24 +4085,13 @@ if (typeof exports === 'object' && typeof module === 'object') {
             if (!imgEntry) throw new Error("Live Photo 内に静止画ファイルが見つかりませんでした。");
             const data = await extractZipEntryBytes(parsed, imgEntry);
             const srcBlob = new Blob([data], { type: getMimeForExt(imgEntry.ext) });
-            const res = await convertImageBlob(srcBlob, safeBase, target);
+            const res = await convertImageBlob(srcBlob, safeBase, target, imgEntry.ext);
             return { type: "single", blob: res.blob, filename: `${safeBase}.${res.ext}`, text: res.text };
-          }
-
-          if (action.startsWith("video:img:")) {
-            const target = action.slice(10);
-            const frameCanvas = await captureVideoFrameToCanvas(item.file, target === "pdf");
-            if (target === "pdf") {
-              const pngBlob = await canvasToBlob(frameCanvas, "image/png");
-              return { type: "single", blob: await imagesToPdfBlob([pngBlob]), filename: `${safeBase}.pdf` };
-            }
-            const blob = await canvasToBlob(frameCanvas, "image/png");
-            return { type: "single", blob, filename: `${safeBase}.${target}` };
           }
 
           if (action.startsWith("img:")) {
             const target = action.slice(4);
-            const res = await convertImageBlob(item.file, safeBase, target);
+            const res = await convertImageBlob(item.file, safeBase, target, item.ext);
             return { type: "single", blob: res.blob, filename: `${safeBase}.${res.ext}`, text: res.text };
           }
 
@@ -3885,7 +4136,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
                 const data = await extractZipEntryBytes(parsed, entry);
                 blobs.push(new Blob([data], { type: getMimeForExt(entry.ext) }));
               }
-              return { type: "single", blob: await imagesToPdfBlob(blobs), filename: `${safeBase}.pdf` };
+              return { type: "single", blob: await imagesToPdfBlob(blobs, imgEntries.map((e) => e.ext)), filename: `${safeBase}.pdf` };
             }
 
             const used = new Set();
@@ -3893,7 +4144,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
             for (const entry of imgEntries) {
               const data = await extractZipEntryBytes(parsed, entry);
               const srcBlob = new Blob([data], { type: getMimeForExt(entry.ext) });
-              const res = await convertImageBlob(srcBlob, entry.base, target);
+              const res = await convertImageBlob(srcBlob, entry.base, target, entry.ext);
               zipOut.push({
                 name: makeUniqueName(`${entry.base}.${res.ext}`, used),
                 data: new Uint8Array(await res.blob.arrayBuffer()),
@@ -3937,7 +4188,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
         }
 
         if (action === "multi:img:pdf") {
-          const blob = await imagesToPdfBlob(state.files.map((f) => f.file));
+          const blob = await imagesToPdfBlob(state.files.map((f) => f.file), state.files.map((f) => f.ext));
           return { type: "single", blob, filename: `${safeBase}.pdf` };
         }
 
@@ -3946,7 +4197,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
           const used = new Set();
           const entries = [];
           for (const item of state.files) {
-            const res = await convertImageBlob(item.file, item.base, target);
+            const res = await convertImageBlob(item.file, item.base, target, item.ext);
             entries.push({
               name: makeUniqueName(`${item.base}.${res.ext}`, used),
               data: new Uint8Array(await res.blob.arrayBuffer()),
@@ -3962,15 +4213,6 @@ if (typeof exports === 'object' && typeof module === 'object') {
           }
           const combined = chunks.join("\n\n");
           return { type: "single", blob: new Blob([combined], { type: MIME_MAP.txt }), filename: `${safeBase}.txt`, text: combined };
-        }
-
-        if (action === "multi:txt:merge_pdf") {
-          const chunks = [];
-          for (const item of state.files) {
-            chunks.push(`■ ${item.file.name}\n${(await item.file.text()).replace(/^\uFEFF/, "")}`);
-          }
-          const blob = await textToPdfBlob(chunks.join("\n\n"), safeBase);
-          return { type: "single", blob, filename: `${safeBase}.pdf` };
         }
 
         if (action.startsWith("multi:txt:")) {
