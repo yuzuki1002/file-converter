@@ -598,6 +598,7 @@
     .select-wrap {
       position: relative;
     }
+      .format-caption { margin: 8px 2px 0; font-size: 12px; line-height: 1.5; color: #64748b; }
 
     .select-input {
       appearance: none;
@@ -1185,6 +1186,7 @@
               <select id="format-select" class="select-input" disabled>
                 <option value="">ファイルを選択してください</option>
               </select>
+              <p id="format-caption" class="format-caption" hidden></p>
               <svg class="select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
@@ -1334,6 +1336,7 @@ if (typeof exports === 'object' && typeof module === 'object') {
 
       const outputForm = document.getElementById("output-form");
       const formatSelect = document.getElementById("format-select");
+      const formatCaption = document.getElementById("format-caption");
       const filenameGroup = document.getElementById("filename-group");
       const filenameWrap = document.getElementById("filename-wrap");
       const outputFilename = document.getElementById("output-filename");
@@ -2447,9 +2450,74 @@ if (typeof exports === 'object' && typeof module === 'object') {
         return new Blob([header, pngBytes], { type: "image/x-icon" });
       }
 
-      // Pure JS Multi-Page PDF 1.4 Generator (exact byte offsets, JPEG DCTDecode at max quality)
+      async function tryDeflateZlib(bytes) {
+        try {
+          if (typeof CompressionStream === "undefined") return null;
+          const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate"));
+          return new Uint8Array(await new Response(stream).arrayBuffer());
+        } catch {
+          return null;
+        }
+      }
+
+      async function canvasToFlateRgb(canvas) {
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        const rgb = new Uint8Array(canvas.width * canvas.height * 3);
+        for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+          rgb[j] = rgba[i];
+          rgb[j + 1] = rgba[i + 1];
+          rgb[j + 2] = rgba[i + 2];
+        }
+        const deflated = await tryDeflateZlib(rgb);
+        return deflated
+          ? { bytes: deflated, filter: "FlateDecode", colorSpace: "/DeviceRGB" }
+          : { bytes: rgb, filter: null, colorSpace: "/DeviceRGB" };
+      }
+
+      function getJpegDimensionsAndOrientation(bytes) {
+        if (!bytes || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+        let width = 0, height = 0, orientation = 1, offset = 2;
+        while (offset + 4 <= bytes.length) {
+          if (bytes[offset] !== 0xff) break;
+          const marker = bytes[offset + 1];
+          if (marker === 0xd9 || marker === 0xda) break;
+          const length = (bytes[offset + 2] << 8) | bytes[offset + 3];
+          if (length < 2 || offset + 2 + length > bytes.length) break;
+          const seg = offset + 4;
+          if (marker === 0xe1 && length >= 8 &&
+              bytes[seg] === 0x45 && bytes[seg+1] === 0x78 && bytes[seg+2] === 0x69 && bytes[seg+3] === 0x66 &&
+              bytes[seg+4] === 0 && bytes[seg+5] === 0) {
+            const tiff = seg + 6;
+            const little = bytes[tiff] === 0x49 && bytes[tiff+1] === 0x49;
+            const u16 = (o) => little ? bytes[o] | (bytes[o+1] << 8) : (bytes[o] << 8) | bytes[o+1];
+            const u32 = (o) => little
+              ? (bytes[o] | (bytes[o+1] << 8) | (bytes[o+2] << 16) | (bytes[o+3] << 24)) >>> 0
+              : ((bytes[o] << 24) | (bytes[o+1] << 16) | (bytes[o+2] << 8) | bytes[o+3]) >>> 0;
+            if (tiff + 8 <= bytes.length && u16(tiff + 2) === 42) {
+              const ifd = tiff + u32(tiff + 4);
+              if (ifd + 2 <= bytes.length) {
+                const count = u16(ifd);
+                for (let i = 0; i < count; i++) {
+                  const entry = ifd + 2 + i * 12;
+                  if (entry + 12 > bytes.length) break;
+                  if (u16(entry) === 0x0112) { orientation = u16(entry + 8) || 1; break; }
+                }
+              }
+            }
+          }
+          if ((marker >= 0xc0 && marker <= 0xcf) && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+            height = (bytes[seg + 1] << 8) | bytes[seg + 2];
+            width = (bytes[seg + 3] << 8) | bytes[seg + 4];
+          }
+          offset += 2 + length;
+        }
+        return width && height ? { width, height, orientation } : null;
+      }
+
+      // Pure JS Multi-Page PDF 1.4 Generator (lossless: raw JPEG DCTDecode or FlateDecode RGB)
       function buildPdfFromJpegPages(pages) {
-        // pages: Array<{ jpegBytes: Uint8Array, imgW: number, imgH: number, pageW: number, pageH: number }>
+        // pages: Array<{ bytes|jpegBytes, imgW, imgH, pageW, pageH, filter, colorSpace }>
         const encoder = new TextEncoder();
         const chunks = [];
         let offset = 0;
@@ -2497,11 +2565,13 @@ if (typeof exports === 'object' && typeof module === 'object') {
         for (const m of objectsMeta) {
           // Image XObject
           startObj(m.imgId);
+          const imgBytes = m.bytes || m.jpegBytes;
+          const filter = m.filter === undefined ? "DCTDecode" : m.filter;
           pushStr(
             `<< /Type /XObject /Subtype /Image /Width ${m.imgW} /Height ${m.imgH} ` +
-            `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${m.jpegBytes.length} >>\nstream\n`
+            `/ColorSpace ${m.colorSpace || "/DeviceRGB"} /BitsPerComponent 8${filter ? ` /Filter /${filter}` : ""} /Length ${imgBytes.length} >>\nstream\n`
           );
-          pushBytes(m.jpegBytes);
+          pushBytes(imgBytes);
           pushStr("\nendstream");
           endObj();
 
@@ -2541,21 +2611,23 @@ if (typeof exports === 'object' && typeof module === 'object') {
       async function imagesToPdfBlob(imageBlobs) {
         const pages = [];
         for (const blob of imageBlobs) {
-          const canvas = await renderImageToCanvas(blob, true);
-          const jpgBlob = await canvasToBlob(canvas, "image/jpeg", 1.0);
-          const jpegBytes = new Uint8Array(await jpgBlob.arrayBuffer());
-          // Convert px to pt preserving exact aspect ratio (clamp max dimension to 842pt for comfortable viewer display)
-          const rawW = canvas.width * 0.75;
-          const rawH = canvas.height * 0.75;
+          const rawBytes = new Uint8Array(await blob.arrayBuffer());
+          const jpegInfo = getJpegDimensionsAndOrientation(rawBytes);
+          let page;
+          if (jpegInfo && jpegInfo.orientation === 1) {
+            page = { bytes: rawBytes, filter: "DCTDecode", colorSpace: "/DeviceRGB", imgW: jpegInfo.width, imgH: jpegInfo.height };
+          } else {
+            const canvas = await renderImageToCanvas(blob, true);
+            const flate = await canvasToFlateRgb(canvas);
+            page = { ...flate, imgW: canvas.width, imgH: canvas.height };
+          }
+          const rawW = page.imgW * 0.75;
+          const rawH = page.imgH * 0.75;
           const maxDim = Math.max(rawW, rawH);
           const scale = maxDim > 842 ? 842 / maxDim : 1;
-          pages.push({
-            jpegBytes,
-            imgW: canvas.width,
-            imgH: canvas.height,
-            pageW: Math.max(1, rawW * scale),
-            pageH: Math.max(1, rawH * scale),
-          });
+          page.pageW = Math.max(1, rawW * scale);
+          page.pageH = Math.max(1, rawH * scale);
+          pages.push(page);
         }
         return buildPdfFromJpegPages(pages);
       }
@@ -2631,9 +2703,9 @@ if (typeof exports === 'object' && typeof module === 'object') {
           ctx.textAlign = "center";
           ctx.fillText(`${p + 1} / ${totalPages}`, pageWpx / 2, pageHpx - 38);
 
-          const jpgBlob = await canvasToBlob(canvas, "image/jpeg", 1.0);
+          const flate = await canvasToFlateRgb(canvas);
           pages.push({
-            jpegBytes: new Uint8Array(await jpgBlob.arrayBuffer()),
+            ...flate,
             imgW: pageWpx,
             imgH: pageHpx,
             pageW: 595.28,
@@ -2645,6 +2717,9 @@ if (typeof exports === 'object' && typeof module === 'object') {
       }
 
       async function convertImageBlob(sourceBlob, baseName, targetFormat) {
+        if (targetFormat === "jpg" || targetFormat === "jpeg" || targetFormat === "webp") {
+          throw new Error("不可逆形式への出力には対応していません。可逆圧縮（無劣化）形式を選んでください。");
+        }
         if (targetFormat === "pdf") {
           return { blob: await imagesToPdfBlob([sourceBlob]), ext: "pdf", note: "最高画質で PDF 化しました" };
         }
@@ -2670,25 +2745,14 @@ if (typeof exports === 'object' && typeof module === 'object') {
           const canvas = await renderImageToCanvas(sourceBlob, true);
           return { blob: canvasToBmpBlob(canvas), ext: "bmp" };
         }
-        if (targetFormat === "ico") {
-          const canvas = await renderImageToCanvas(sourceBlob, false);
-          return { blob: await canvasToIcoBlob(canvas), ext: "ico" };
-        }
-        if (targetFormat === "jpg") {
-          const canvas = await renderImageToCanvas(sourceBlob, true);
-          return { blob: await canvasToBlob(canvas, "image/jpeg", 1.0), ext: "jpg" };
-        }
-        if (targetFormat === "webp") {
-          const canvas = await renderImageToCanvas(sourceBlob, false);
-          const blob = await canvasToBlob(canvas, "image/webp", 1.0);
-          if (blob.type !== "image/webp") {
-            throw new Error("お使いのブラウザは WebP 形式の書き出しに対応していません。");
-          }
-          return { blob, ext: "webp" };
-        }
         // Default: lossless PNG
         const canvas = await renderImageToCanvas(sourceBlob, false);
-        return { blob: await canvasToBlob(canvas, "image/png"), ext: "png" };
+        const pngBlob = await canvasToBlob(canvas, "image/png");
+        const head = new Uint8Array(await sourceBlob.slice(0, 16).arrayBuffer());
+        if (sniffImageKind(head) === "png" && sourceBlob.size <= pngBlob.size) {
+          return { blob: sourceBlob, ext: "png" };
+        }
+        return { blob: pngBlob, ext: "png" };
       }
 
       // ============================================================
@@ -3350,12 +3414,10 @@ if (typeof exports === 'object' && typeof module === 'object') {
           ]);
 
           if (allImages) {
-            addOptGroup(formatSelect, "一括画像変換（最高画質100%）", [
+            addOptGroup(formatSelect, "一括画像変換（可逆圧縮・無劣化）", [
               { value: "multi:img:png", label: "すべて PNG に変換 → ZIP (.zip)", ext: "zip", caption: "ロスレス PNG で一括変換します" },
-              { value: "multi:img:jpg", label: "すべて JPG に変換 → ZIP (.zip)", ext: "zip", caption: "最高画質 JPG (品質100%) で一括変換します" },
-              { value: "multi:img:webp", label: "すべて WebP に変換 → ZIP (.zip)", ext: "zip", caption: "最高画質 WebP (品質100%) で一括変換します" },
               { value: "multi:img:bmp", label: "すべて BMP に変換 → ZIP (.zip)", ext: "zip", caption: "無圧縮 BMP で一括変換します" },
-              { value: "multi:img:pdf", label: "1つの PDF にまとめる (.pdf)", ext: "pdf", caption: "全画像を最高画質の複数ページ PDF に結合します" },
+              { value: "multi:img:pdf", label: "1つの PDF にまとめる (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく複数ページ PDF に結合します" },
             ]);
           } else if (allTexts) {
             addOptGroup(formatSelect, "一括テキスト変換", [
@@ -3385,23 +3447,19 @@ if (typeof exports === 'object' && typeof module === 'object') {
         const norm = normalizeFormat(item.ext, item.file.type);
 
         if (item.category === "image") {
-          addOptGroup(formatSelect, "画像形式（常に最高画質）", [
+          addOptGroup(formatSelect, "画像形式（可逆圧縮・無劣化）", [
             { value: "img:png", label: norm === "png" ? "PNG (.png)（同じ形式）" : "PNG (.png)", ext: "png", caption: "ロスレス（劣化なし）で保存します" },
-            { value: "img:jpg", label: norm === "jpg" ? "JPG (.jpg)（同じ形式）" : "JPG (.jpg)", ext: "jpg", caption: "常に最高画質（100%）で保存・透過は白背景になります" },
-            { value: "img:webp", label: norm === "webp" ? "WebP (.webp)（同じ形式）" : "WebP (.webp)", ext: "webp", caption: "常に最高画質（100%）で保存します" },
             { value: "img:bmp", label: norm === "bmp" ? "BMP (.bmp)（同じ形式）" : "BMP (.bmp)", ext: "bmp", caption: "無圧縮 24bit BMP で保存します" },
-            { value: "img:ico", label: "ICO アイコン (.ico)", ext: "ico", caption: "最大 256×256px のアイコン形式で保存します" },
             { value: "img:svg", label: "SVG 埋め込み (.svg)", ext: "svg", caption: "ロスレス PNG を埋め込んだ SVG 形式で保存します" },
           ]);
           addOptGroup(formatSelect, "ドキュメント・圧縮・その他", [
-            { value: "img:pdf", label: "PDF (.pdf)", ext: "pdf", caption: "最高画質画像を埋め込んだ PDF で保存します" },
+            { value: "img:pdf", label: "PDF (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく PDF に保存します" },
             { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip", caption: "元のファイルを ZIP アーカイブにまとめます" },
             { value: "archive:gz", label: "GZIP 圧縮 (.gz)", ext: "gz", caption: "GZIP 形式で圧縮して保存します" },
             { value: "img:html", label: "HTML 埋め込み (.html)", ext: "html", caption: "画像を表示する単体 HTML ファイルを作成します" },
             { value: "img:txt", label: "Base64 テキスト (.txt)", ext: "txt", caption: "Data URL 文字列として保存します" },
           ]);
-          const defaultVal = ["png", "jpg", "webp"].find((e) => e !== norm) || "png";
-          formatSelect.value = `img:${defaultVal}`;
+          formatSelect.value = "img:png";
         } else if (item.category === "text") {
           addOptGroup(formatSelect, "テキスト・データ形式", [
             { value: "txt:txt", label: norm === "txt" ? "TXT (.txt)（同じ形式）" : "TXT (.txt)", ext: "txt" },
@@ -3423,10 +3481,9 @@ if (typeof exports === 'object' && typeof module === 'object') {
           formatSelect.value = `txt:${defaultVal}`;
         } else if (item.category === "livp") {
           addOptGroup(formatSelect, "Live Photo（静止画を抽出・変換）", [
-            { value: "livp:img:png", label: "静止画を PNG に変換 (.png)", ext: "png" },
-            { value: "livp:img:jpg", label: "静止画を JPG に変換 (.jpg)", ext: "jpg" },
-            { value: "livp:img:webp", label: "静止画を WebP に変換 (.webp)", ext: "webp" },
-            { value: "livp:img:pdf", label: "静止画を PDF に変換 (.pdf)", ext: "pdf" },
+            { value: "livp:img:png", label: "静止画を PNG に変換 (.png)", ext: "png", caption: "可逆圧縮で画質劣化なく保存します" },
+            { value: "livp:img:bmp", label: "静止画を BMP に変換 (.bmp)", ext: "bmp", caption: "無圧縮で画質劣化なく保存します" },
+            { value: "livp:img:pdf", label: "静止画を PDF に変換 (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく PDF に保存します" },
           ]);
           addOptGroup(formatSelect, "Live Photo 解凍・その他", [
             { value: "zip:extract", label: "静止画と動画を解凍して保存", ext: "", hideName: true },
@@ -3435,10 +3492,8 @@ if (typeof exports === 'object' && typeof module === 'object') {
           formatSelect.value = "livp:img:png";
         } else if (item.category === "video") {
           addOptGroup(formatSelect, "動画から静止画を書き出し", [
-            { value: "video:img:png", label: "フレームを PNG に書き出し (.png)", ext: "png" },
-            { value: "video:img:jpg", label: "フレームを JPG に書き出し (.jpg)", ext: "jpg" },
-            { value: "video:img:webp", label: "フレームを WebP に書き出し (.webp)", ext: "webp" },
-            { value: "video:img:pdf", label: "フレームを PDF に書き出し (.pdf)", ext: "pdf" },
+            { value: "video:img:png", label: "フレームを PNG に書き出し (.png)", ext: "png", caption: "可逆圧縮で画質劣化なく保存します" },
+            { value: "video:img:pdf", label: "フレームを PDF に書き出し (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく PDF に保存します" },
           ]);
           addOptGroup(formatSelect, "アーカイブ・エンコード", [
             { value: "archive:zip", label: "ZIP 圧縮 (.zip)", ext: "zip" },
@@ -3456,9 +3511,8 @@ if (typeof exports === 'object' && typeof module === 'object') {
           if (hasImg) {
             addOptGroup(formatSelect, "中の画像をまとめて変換", [
               { value: "zip:img:png", label: "画像を PNG に一括変換 → ZIP (.zip)", ext: "zip", caption: "ロスレス PNG で変換して ZIP に保存します" },
-              { value: "zip:img:jpg", label: "画像を JPG に一括変換 → ZIP (.zip)", ext: "zip", caption: "最高画質 JPG (100%) で変換して ZIP に保存します" },
-              { value: "zip:img:webp", label: "画像を WebP に一括変換 → ZIP (.zip)", ext: "zip", caption: "最高画質 WebP (100%) で変換して ZIP に保存します" },
-              { value: "zip:img:pdf", label: "画像を1つの PDF に結合 (.pdf)", ext: "pdf", caption: "中の画像を最高画質の PDF にまとめます" },
+              { value: "zip:img:bmp", label: "画像を BMP に一括変換 → ZIP (.zip)", ext: "zip", caption: "無圧縮 BMP で変換して ZIP に保存します" },
+              { value: "zip:img:pdf", label: "画像を1つの PDF に結合 (.pdf)", ext: "pdf", caption: "可逆圧縮で画質劣化なく PDF にまとめます" },
             ]);
           }
           if (hasTxt) {
@@ -3513,8 +3567,12 @@ if (typeof exports === 'object' && typeof module === 'object') {
           extSuffix.textContent = ".ext";
           extSuffix.classList.add("is-empty");
           filenameGroup.hidden = false;
+          formatCaption.textContent = "";
+          formatCaption.hidden = true;
           return;
         }
+        formatCaption.textContent = selected.dataset.caption || "";
+        formatCaption.hidden = !selected.dataset.caption;
         const hideName = selected.dataset.hideName === "1";
         filenameGroup.hidden = hideName;
         const ext = selected.dataset.ext || "";
@@ -3771,15 +3829,12 @@ if (typeof exports === 'object' && typeof module === 'object') {
 
           if (action.startsWith("video:img:")) {
             const target = action.slice(10);
-            const fillWhite = target === "jpg" || target === "pdf";
-            const frameCanvas = await captureVideoFrameToCanvas(item.file, fillWhite);
+            const frameCanvas = await captureVideoFrameToCanvas(item.file, target === "pdf");
             if (target === "pdf") {
-              const jpgBlob = await canvasToBlob(frameCanvas, "image/jpeg", 1.0);
-              return { type: "single", blob: await imagesToPdfBlob([jpgBlob]), filename: `${safeBase}.pdf` };
+              const pngBlob = await canvasToBlob(frameCanvas, "image/png");
+              return { type: "single", blob: await imagesToPdfBlob([pngBlob]), filename: `${safeBase}.pdf` };
             }
-            const mime = target === "jpg" ? "image/jpeg" : target === "webp" ? "image/webp" : "image/png";
-            const quality = target === "png" ? undefined : 1.0;
-            const blob = await canvasToBlob(frameCanvas, mime, quality);
+            const blob = await canvasToBlob(frameCanvas, "image/png");
             return { type: "single", blob, filename: `${safeBase}.${target}` };
           }
 
